@@ -99,16 +99,25 @@ function _generate_with_gemini(string $prompt, int $slides_count, string $templa
     return $result;
 }
 
-// ─── Main text generation (Gemini → Mock fallback) ────────
+// ─── Main text generation (provider: gemini | pollinations | mock) ────
 
 function generate_carousel_content(string $prompt, int $slides_count, string $template, string $tone, string $language): array {
-    $gemini_key = env('GEMINI_API_KEY', '');
+    $text_provider = env('TEXT_PROVIDER', 'gemini');
 
-    if ($gemini_key) {
+    if ($text_provider === 'pollinations') {
+        try {
+            return _generate_with_pollinations_text($prompt, $slides_count, $template, $tone, $language);
+        } catch (Exception $e) {
+            error_log('[AiService] Pollinations text failed: ' . $e->getMessage());
+        }
+    }
+
+    $gemini_key = env('GEMINI_API_KEY', '');
+    if ($text_provider === 'gemini' && $gemini_key) {
         try {
             return _generate_with_gemini($prompt, $slides_count, $template, $tone, $language);
         } catch (Exception $e) {
-            error_log("[AiService] Gemini failed: " . $e->getMessage());
+            error_log('[AiService] Gemini failed: ' . $e->getMessage());
         }
     }
 
@@ -188,16 +197,34 @@ function _generate_with_stability(string $image_prompt): string {
     return $body; // raw PNG bytes
 }
 
-// ─── Pollinations AI image generation (free, no key) ─────
+// ─── Pollinations AI (gen.pollinations.ai) ──────────────
+// Docs: https://enter.pollinations.ai/api/docs
+// Base URL: https://gen.pollinations.ai
+// Auth: Authorization: Bearer sk_... or ?key=sk_...
 
 function _pollinations_url(string $image_prompt): string {
-    $encoded = urlencode(mb_substr($image_prompt, 0, 500));
+    $api_key = env('POLLINATIONS_API_KEY', '');
+    $model   = env('POLLINATIONS_IMAGE_MODEL', 'flux');
+    $encoded = rawurlencode(mb_substr($image_prompt, 0, 500));
     $seed    = mt_rand(1, 999999);
-    return "https://image.pollinations.ai/prompt/{$encoded}?width=1024&height=1024&seed={$seed}&nologo=true&model=flux";
+    $url     = "https://gen.pollinations.ai/image/{$encoded}?width=1024&height=1024&seed={$seed}&model={$model}&enhance=false";
+    if ($api_key) {
+        $url .= '&key=' . urlencode($api_key);
+    }
+    return $url;
 }
 
 function _generate_with_pollinations(string $image_prompt): string {
-    $url = _pollinations_url($image_prompt);
+    $api_key = env('POLLINATIONS_API_KEY', '');
+    $model   = env('POLLINATIONS_IMAGE_MODEL', 'flux');
+    $encoded = rawurlencode(mb_substr($image_prompt, 0, 500));
+    $seed    = mt_rand(1, 999999);
+    $url     = "https://gen.pollinations.ai/image/{$encoded}?width=1024&height=1024&seed={$seed}&model={$model}&enhance=false";
+
+    $headers = ['Accept: image/jpeg, image/png, */*'];
+    if ($api_key) {
+        $headers[] = 'Authorization: Bearer ' . $api_key;
+    }
 
     $ch = curl_init($url);
     curl_setopt_array($ch, [
@@ -205,6 +232,7 @@ function _generate_with_pollinations(string $image_prompt): string {
         CURLOPT_FOLLOWLOCATION => true,
         CURLOPT_TIMEOUT        => 120,
         CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_HTTPHEADER     => $headers,
     ]);
     $body   = curl_exec($ch);
     $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -212,18 +240,81 @@ function _generate_with_pollinations(string $image_prompt): string {
     curl_close($ch);
 
     if ($error) throw new RuntimeException("Pollinations cURL error: $error");
+    if ($status === 401) throw new RuntimeException('Pollinations: API key missing or invalid (401)');
+    if ($status === 402) throw new RuntimeException('Pollinations: insufficient pollen balance (402)');
     if ($status !== 200 || strlen($body) < 1000) {
-        throw new RuntimeException("Pollinations error $status");
+        throw new RuntimeException("Pollinations error $status: " . substr($body, 0, 200));
     }
 
-    return $body; // raw image bytes
+    return $body; // raw image bytes (JPEG or PNG)
+}
+
+// ─── Pollinations text generation (OpenAI-compatible) ────
+
+function _generate_with_pollinations_text(string $prompt, int $slides_count, string $template, string $tone, string $language): array {
+    $api_key = env('POLLINATIONS_API_KEY', '');
+    if (!$api_key) throw new RuntimeException('No Pollinations API key');
+
+    $model = env('POLLINATIONS_TEXT_MODEL', 'openai');
+    $url   = 'https://gen.pollinations.ai/v1/chat/completions';
+
+    $payload = [
+        'model'    => $model,
+        'messages' => [
+            [
+                'role'    => 'system',
+                'content' => 'You are a professional social media content strategist. Generate engaging carousel content with clear structure. Always respond in valid JSON format as specified.',
+            ],
+            [
+                'role'    => 'user',
+                'content' => build_carousel_prompt($prompt, $slides_count, $template, $tone, $language),
+            ],
+        ],
+        'response_format' => ['type' => 'json_object'],
+    ];
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_TIMEOUT        => 60,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_HTTPHEADER     => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $api_key,
+        ],
+        CURLOPT_POSTFIELDS => json_encode($payload),
+    ]);
+    $body   = curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $error  = curl_error($ch);
+    curl_close($ch);
+
+    if ($error) throw new RuntimeException("Pollinations text cURL error: $error");
+    if ($status === 401) throw new RuntimeException('Pollinations text: invalid API key (401)');
+    if ($status === 402) throw new RuntimeException('Pollinations text: insufficient pollen balance (402)');
+    if ($status !== 200) {
+        throw new RuntimeException("Pollinations text error {$status}: " . substr($body, 0, 300));
+    }
+
+    $data = json_decode($body, true);
+    $text = $data['choices'][0]['message']['content'] ?? null;
+    if (!$text) throw new RuntimeException('Pollinations text: empty response');
+
+    $result = json_decode($text, true);
+    if (!$result || !isset($result['slides'])) {
+        throw new RuntimeException('Pollinations text: invalid JSON: ' . substr($text, 0, 200));
+    }
+
+    return $result;
 }
 
 // ─── Main image generator ────────────────────────────────────────────
 // IMAGE_PROVIDER env options:
-//   stability  — Stability AI (paid, high quality)
-//   pollinations_url — return Pollinations URL directly, no download (fast)
-//   pollinations  — download from Pollinations and serve locally (default)
+//   gemini            — Gemini image generation (default)
+//   stability         — Stability AI (paid, high quality)
+//   pollinations_url  — return Pollinations CDN URL directly, no download (fast)
+//   pollinations      — download from gen.pollinations.ai and serve locally
 
 function generate_image(string $image_prompt): string {
     $provider    = env('IMAGE_PROVIDER', 'gemini');
