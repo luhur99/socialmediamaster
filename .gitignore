@@ -1,0 +1,31 @@
+# Environment — NEVER commit real credentials
+.env
+
+# Uploaded/generated images
+uploads/*.jpg
+uploads/*.jpeg
+uploads/*.png
+uploads/*.gif
+uploads/*.webp
+
+# Setup helpers (not needed in repo)
+setup/gen_key.php
+setup/parse_response.php
+setup/show_*.php
+setup/resp_*.json
+setup/test_*.json
+
+# Temp / test files
+test_image.php
+setup/last_response.txt
+setup/page_out.html
+
+# PHP error logs
+*.log
+php_errors.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
